@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::{Backend, Headless, PROTOCOL_VERSION, Server, call_tool, command_tool_name};
+use crate::{Backend, Headless, PROTOCOL_VERSION, Server, call_tool, command_tool_name, tool_definitions};
 
 /// An undated file takes its own date (#1216): give the fixture the date its folder template expects (noon UTC,
 /// the same day in every time zone the tests run in).
@@ -92,11 +92,13 @@ fn import_tool_copies_with_a_folder_template() {
     file_dated_2026_01_14(&src.join("a.png"));
     let mut b = Headless::demo();
     b.session.clock = Box::new(|| "2026-01-14T05:58:48".to_string());
-    let args =
-        json!({"paths": [src.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "{date:%Y}/{date:%Y%m%d}"});
+    let backup = base.join("backup");
+    let args = json!({"paths": [src.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "{date:%Y}/{date:%Y%m%d}",
+                      "backup": backup.to_string_lossy()});
     let r = call_tool(&mut b, "import", &args);
     assert!(!r.is_error, "{r:?}");
     assert!(dest.join("2026").join("20260114").join("a.png").is_file());
+    assert!(backup.join("2026").join("20260114").join("a.png").is_file(), "the backup mirrors the destination");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -328,6 +330,18 @@ fn command_tools_run_commands() {
 }
 
 #[test]
+fn command_tool_hints_follow_read_only() {
+    let mut b = Headless::demo();
+    let tools = tool_definitions(&mut b, true);
+    let hints = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("missing {name}"))["annotations"].clone();
+    let read = hints(&command_tool_name("catalog.query"));
+    assert_eq!((&read["readOnlyHint"], &read["destructiveHint"]), (&json!(true), &json!(false)));
+    // not journaled, but it changes state: still an edit
+    let write = hints(&command_tool_name("print.template.delete"));
+    assert_eq!((&write["readOnlyHint"], &write["destructiveHint"]), (&json!(false), &json!(true)));
+}
+
+#[test]
 fn set_develop_values_and_settings() {
     let mut b = Headless::demo();
     let first = b.session.visible_cloned()[0];
@@ -538,4 +552,150 @@ fn the_clipboard_tool_cuts_copies_and_pastes_in_the_app() {
     let r = call_tool(&mut b, "clipboard", &json!({"action": "paste", "text": "travel"}));
     assert!(!r.is_error, "{r:?}");
     assert_eq!(b.0, vec![("ui.clipboard".to_string(), json!({"action": "paste", "text": "travel"}))]);
+}
+
+/// A running app that writes the PNG `ui.render` / `ui.screenshot` ask for. It notes each path and
+/// what its folder looked like then; with `dies_mid_write` it leaves a half-written temp file and
+/// fails instead, like an app that quits part-way through.
+struct PngWriter {
+    seen: Vec<(std::path::PathBuf, Option<std::fs::Metadata>)>,
+    dies_mid_write: bool,
+}
+
+impl Backend for PngWriter {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        assert!(matches!(method, "ui.render" | "ui.screenshot"), "{method}");
+        let path = std::path::PathBuf::from(params["path"].as_str().unwrap());
+        self.seen.push((path.clone(), path.parent().and_then(|d| std::fs::symlink_metadata(d).ok())));
+        if self.dies_mid_write {
+            std::fs::write(path.with_file_name(".lightcraft-mcp-test.tmp"), b"half a png").unwrap();
+            return Err("connection closed".into());
+        }
+        crate::write_image(&path, &lightcraft_raster::Rgba8::new(1, 1), 92)?;
+        Ok(json!({"width": 1, "height": 1}))
+    }
+    fn has_ui(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        "png writer".into()
+    }
+}
+
+/// Renders and screenshots reach the agent through a PNG the app writes. In a shared /tmp other
+/// users could read it or take its predictable name first and make the render fail, so it goes in
+/// a new folder of its own, private on Unix, that is gone afterwards even when the write fails
+/// (#2573).
+#[test]
+fn render_and_screenshot_pngs_go_through_a_private_folder() {
+    let mut b = PngWriter { seen: vec![], dies_mid_write: false };
+    for (tool, args) in [("render_photo", json!({"id": 1})), ("render_preview", json!({"id": 1})), ("screenshot", json!({}))] {
+        let r = call_tool(&mut b, tool, &args);
+        assert!(!r.is_error, "{tool}: {r:?}");
+        assert_eq!(r.image().map(|(_, mime)| mime), Some("image/png"), "{tool}: {r:?}");
+    }
+    b.dies_mid_write = true;
+    assert!(call_tool(&mut b, "screenshot", &json!({})).is_error);
+    assert_eq!(b.seen.len(), 4);
+    let temp = std::env::temp_dir();
+    let mut folders = vec![];
+    for (file, folder) in &b.seen {
+        let dir = file.parent().unwrap();
+        let meta = folder.as_ref().unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink(), "{}", dir.display());
+        assert_ne!(dir, temp, "{} is right in the shared temp dir", file.display());
+        assert_eq!(dir.parent(), Some(temp.as_path()), "{}", file.display());
+        assert!(dir.file_name().unwrap().to_string_lossy().starts_with("lightcraft-mcp-"), "{}", dir.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700, "{}", dir.display());
+        }
+        assert!(!dir.exists(), "{} was left behind", dir.display());
+        assert!(!folders.contains(&dir), "{} was used twice", dir.display());
+        folders.push(dir);
+    }
+}
+
+/// Issue #4496: the Gemini API takes only string `enum`s in a tool's parameters and refuses the whole tool list
+/// (400) for one integer enum, so no helper tool declares one.
+#[test]
+fn every_enum_in_the_helper_tools_is_a_list_of_strings() {
+    fn check(at: &str, v: &Value, bad: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(e) = m.get("enum")
+                    && !e.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string))
+                {
+                    bad.push(format!("{at}: {e}"));
+                }
+                for (k, x) in m {
+                    check(&format!("{at}.{k}"), x, bad);
+                }
+            }
+            Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| check(&format!("{at}[{i}]"), x, bad)),
+            _ => {}
+        }
+    }
+    let mut bad = Vec::new();
+    for has_ui in [false, true] {
+        for t in crate::tools::helper_tools(has_ui) {
+            check(t["name"].as_str().unwrap_or("?"), &t["inputSchema"], &mut bad);
+        }
+    }
+    assert!(bad.is_empty(), "non-string enums: {bad:?}");
+}
+
+/// A wrong type or a missing required argument is an error naming the argument, not a silent default.
+#[test]
+fn helper_arguments_are_checked_for_type_and_required_keys() {
+    use crate::tools::check_args;
+    let rejected = [
+        ("render_photo", json!({"size": "800"}), "size"),
+        ("set_develop", json!({"values": {"light.exposure": "0.5"}}), "light.exposure"),
+        ("select_photos", json!({"ids": 3}), "ids"),
+        ("select_photos", json!({"ids": ["a"]}), "ids[0]"),
+        ("render_photo", json!({"size": 800.5}), "size"),
+        ("render_photo", json!({"size": 800.0}), "size"),
+        ("import", json!({"paths": "/a.jpg"}), "paths"),
+        ("apply_preset", json!({}), "preset"),
+        ("apply_preset", Value::Null, "preset"),
+        ("crop", json!({"rect": [0, 0, 1]}), "rect"),
+        ("command_batch", json!({"steps": [{"params": {}}]}), "steps[0].id"),
+        ("command_run", json!({"id": null}), "id"),
+    ];
+    for (tool, args, arg) in rejected {
+        let e = check_args(tool, &args).expect_err(&format!("{tool} {args} should be rejected"));
+        assert!(e.contains(arg) && e.contains(tool), "{tool} {args}: {e}");
+    }
+    let accepted = [
+        ("render_photo", json!({"size": 800})),
+        ("set_develop", json!({"values": {"light.exposure": 0.5}})),
+        ("select_photos", json!({"ids": [1, 2]})),
+        ("apply_preset", json!({"preset": "p", "amount": 50})),
+        ("command_list", Value::Null),
+        // handlers read a null optional argument as "not given"
+        ("command_run", json!({"id": "catalog.stats", "params": null})),
+        ("render_preview", json!({"id": null, "max_side": 512})),
+        ("command_batch", json!({"steps": [{"id": "catalog.stats", "params": null}]})),
+        // generated command tools are not checked here
+        ("cmd_photo_rate", json!({"rating": "four"})),
+    ];
+    for (tool, args) in accepted {
+        assert_eq!(check_args(tool, &args), Ok(()), "{tool} {args}");
+    }
+    // a non-object stays an error, and so does a misspelled key
+    assert!(check_args("render_photo", &json!(3)).is_err());
+    assert!(check_args("render_photo", &json!({"sizee": 1})).unwrap_err().contains("sizee"));
+}
+
+/// A schema whose `required` names a key it does not declare could never be satisfied.
+#[test]
+fn every_required_helper_argument_is_declared() {
+    for t in crate::tools::helper_tools(true) {
+        let schema = &t["inputSchema"];
+        for k in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            assert!(schema["properties"].get(k).is_some(), "{}: required `{k}` is not a property", t["name"]);
+        }
+    }
 }
